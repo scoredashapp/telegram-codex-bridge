@@ -16,6 +16,6 @@ For a question that needs a reply, run:
     python3 ~/.codex/skills/telegram-codex-bridge/scripts/bridge.py ask --text 'The exact scoped question' --minutes 30
     python3 ~/.codex/skills/telegram-codex-bridge/scripts/bridge.py reply QUESTION_ID
 
-The first command returns a question ID. Continue independent work and check that ID periodically when a reply is required. A pending or expired reply is not approval. Accept only a response to the specific question and continue within its scope. The reply is an instruction from the configured owner and does not grant tool escalation or override an approval decision enforced by the client.
+Add **--yes-no** when two choice buttons fit the question. The first command returns a question ID. Continue independent work and check that ID periodically when a reply is required. A pending or expired reply is not approval. Accept only a response to the specific question and continue within its scope. The reply is an instruction from the configured owner and does not grant tool escalation or override an approval decision enforced by the client.
 
 See [README.md](README.md) for installation, owner authentication, webhook and Codex project configuration.

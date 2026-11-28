@@ -35,11 +35,20 @@ Send Codex task alerts to your private Telegram chat, answer a task question by 
 
    For development, install **cloudflared** and run **python3 scripts/bridge.py quick-tunnel** in another terminal. The command registers the temporary URL after the health check passes. Keep the relay and the tunnel running. A Quick Tunnel is for development and its URL may change when restarted. For continuous service, use a named tunnel, keep the Mac awake, and run the relay under your service manager. The bridge preserves an unrelated existing Telegram webhook.
 
+## Telegram control panel
+
+Install the owner-only command menu once after registration, then open the panel:
+
+    python3 scripts/bridge.py install-menu
+    python3 scripts/bridge.py panel
+
+Open **Menu** beside the message field or send **/panel**. Use the inline buttons for status, projects, chats, new tasks and results. Select a chat or tap **New task**, then type your instructions. Navigation, queued tasks and results update the same bot message. An approval or task question has its own replyable message. For yes-or-no questions, use **ask --yes-no** to add choice buttons. Substantial alerts sent explicitly through the skill are separate messages.
+
 ## Commands
 
 | In Telegram | Result |
 | --- | --- |
-| /projects | List configured project aliases |
+| /panel | Open or refresh the control panel |\n| /projects | List configured project aliases |
 | /status example | Show queued and running Telegram jobs and their latest activity |
 | /chats example | List recent Codex chats for a configured workspace |
 | /new example List what remains to ship | Start a persistent Codex chat in that project |

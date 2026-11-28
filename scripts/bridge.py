@@ -21,25 +21,18 @@ import urllib.parse
 import urllib.request
 
 from codex_rpc import Codex, CodexError
+from panel import HELP, Panel, markup
 
 HOME = Path(os.environ.get("TELEGRAM_CODEX_HOME", "~/.config/telegram-codex-bridge")).expanduser()
 ENDPOINT = "/telegram/webhook"
 TOKEN = re.compile(r"\b[0-9]{6,16}:[A-Za-z0-9_-]{30,}\b")
-HELP = """PNL and project updates
-/status [project] — queued work and current progress
-/projects — configured projects
-/chats [project] — recent Codex chats and IDs
-/new project task — start a new Codex chat
-/continue project chat-id task — continue a Codex chat
-/answer question-id your reply — answer a pending question
-You can also reply directly to a question message or send a task in plain language."""
-
-
 class BridgeError(Exception):
     pass
 
 
-class Bridge:
+class Bridge(Panel):
+    error_type = BridgeError
+
     def __init__(self, home=HOME):
         self.home = home
         path = home / "config.json"
@@ -55,7 +48,8 @@ class Bridge:
         self.secret = self.config["webhook_secret"]
         if self.chat <= 0 or self.chat != self.user or not re.fullmatch(r"[A-Za-z0-9_-]{24,256}", self.secret):
             raise BridgeError("Configure a private owner chat and a random webhook secret.")
-        if self.default not in self.projects or not TOKEN.fullmatch(self.token):
+        if (self.default not in self.projects or not TOKEN.fullmatch(self.token)
+                or any(not re.fullmatch(r"[a-zA-Z0-9_-]{1,20}", key) for key in self.projects)):
             raise BridgeError("Configure the bot token and default project.")
         with self.db() as db:
             db.executescript("""
@@ -126,14 +120,16 @@ class Bridge:
         self.send(text)
         return True
 
-    def ask(self, text, minutes, project=None, thread=None):
+    def ask(self, text, minutes, project=None, thread=None, choices=False):
         question = secrets.token_hex(4)
         with self.db() as db:
             db.execute("INSERT INTO questions (id,expires,project,thread) VALUES (?,?,?,?)",
                        (question,time.time()+minutes*60,project,thread))
         try:
-            message = self.send(f"Question {question}\n\n{text}\n\nReply to this message or use /answer {question} your reply.",
-                                reply_markup={"force_reply": True})
+            buttons = markup([[("✅ Yes",f"answer:{question}:yes"),("❌ No",f"answer:{question}:no")]])
+            directions = "Tap Yes or No, or reply to this message." if choices else "Reply to this message."
+            message = self.send(f"Question {question}\n\n{text}\n\n{directions}",
+                                reply_markup=buttons if choices else {"force_reply":True})
         except BridgeError:
             with self.db() as db:
                 db.execute("DELETE FROM questions WHERE id=?", (question,))
@@ -144,10 +140,12 @@ class Bridge:
 
     def answer(self, key, value, reply_to=None):
         field, identifier = ("message_id", reply_to) if reply_to is not None else ("id", key)
+        where = " AND id=?" if reply_to is not None and key else ""
+        criteria = (key,) if where else ()
         with self.db() as db:
             row = db.execute(
-                f"UPDATE questions SET answer=? WHERE {field}=? AND answer IS NULL AND expires>? RETURNING project,thread",
-                (value,identifier,time.time())).fetchone()
+                f"UPDATE questions SET answer=? WHERE {field}=? AND answer IS NULL AND expires>?{where} RETURNING project,thread",
+                (value,identifier,time.time(),*criteria)).fetchone()
             if row and row["project"] and row["thread"]:
                 db.execute("UPDATE jobs SET state='answered' WHERE thread=? AND state='awaiting reply'", (row["thread"],))
                 db.execute("INSERT INTO jobs (kind,project,prompt,thread) VALUES ('run',?,?,?)",
@@ -157,20 +155,33 @@ class Bridge:
     def receive(self, update):
         if not isinstance(update, dict):
             return
-        message = update.get("message")
         ident = update.get("update_id")
-        if type(ident) is not int or not isinstance(message, dict):
-            return
-        chat, sender = message.get("chat", {}), message.get("from", {})
-        if not isinstance(chat, dict) or not isinstance(sender, dict):
+        callback = update.get("callback_query")
+        if isinstance(callback,dict):
+            message = callback.get("message")
+            sender = callback.get("from")
+            action = callback.get("data")
+            if (not isinstance(action,str) or not 0<len(action.encode())<=64
+                    or not isinstance(callback.get("id"),str)
+                    or not isinstance(message,dict) or type(message.get("message_id")) is not int):
+                return
+            entry = {"callback":callback}
+        else:
+            message = update.get("message")
+            if not isinstance(message,dict):
+                return
+            sender = message.get("from")
+            text = message.get("text")
+            if not isinstance(text,str) or not text.strip() or len(text)>4096:
+                return
+            entry = message
+        chat = message.get("chat")
+        if type(ident) is not int or not isinstance(chat,dict) or not isinstance(sender,dict):
             return
         if chat.get("type") != "private" or chat.get("id") != self.chat or sender.get("id") != self.user or sender.get("is_bot"):
             return
-        text = message.get("text")
-        if not isinstance(text,str) or not text.strip() or len(text)>4096:
-            return
         with self.db() as db:
-            db.execute("INSERT OR IGNORE INTO inbox (update_id,content) VALUES (?,?)", (ident,json.dumps(message)))
+            db.execute("INSERT OR IGNORE INTO inbox (update_id,content) VALUES (?,?)", (ident,json.dumps(entry)))
 
     def status(self, project):
         with self.db() as db:
@@ -189,58 +200,74 @@ class Bridge:
                               (kind,project,prompt,thread)).lastrowid
 
     def dispatch(self, message):
+        if "callback" in message:
+            self.dispatch_callback(message["callback"])
+            return
         text = message["text"].strip()
+        project = self.current_project()
         reply = message.get("reply_to_message")
         if isinstance(reply,dict) and type(reply.get("message_id")) is int:
             if self.answer(None,text,reply["message_id"]):
-                self.send("Reply recorded.")
+                self.panel("✅ Reply recorded. The task can continue.")
                 return
-            # A late or repeated reply to a bridge question cannot become a new task.
             if re.match(r"^Question [a-f0-9]{8}\n", str(reply.get("text",""))):
-                self.send("That question has expired or already has a reply.")
+                self.panel("That question has expired or already has a reply.")
                 return
         command, _, rest = text.partition(" ")
         command = command.split("@",1)[0].lower()
-        if command in {"/start","/help"}:
-            self.send(HELP)
+        if command in {"/start","/panel"}:
+            self.set_preference("panel_input",None)
+            self.panel(f"📁 Active project · {project}\nChoose an action below.")
+            return
+        if command == "/help":
+            self.panel(HELP)
             return
         if command == "/projects":
-            self.send("Projects: " + ", ".join(sorted(self.projects)))
+            choices = [[(("✅ " if key==project else "📁 ")+key,"project:"+key)] for key in sorted(self.projects)]
+            self.panel("📁 Choose a project.",choices+[[("🏠 Home","home")]])
             return
         if command == "/answer":
             key, _, value = rest.strip().partition(" ")
             ok = bool(value.strip()) and self.answer(key,value.strip())
-            self.send("Reply recorded." if ok else "Question unavailable. Check the ID or reply to the question message.")
+            self.panel("✅ Reply recorded." if ok else "Reply to the question or use /answer followed by its ID and your reply.")
             return
         progress_question = re.search(r"^(?:status|progress)(?:\s+update)?\s*\??$|what are you (?:working|doing)|कितना काम बाकी|कहाँ काम|क्या काम कर", text, re.I)
         if command == "/status" or (progress_question and not text.startswith("/")):
-            project = (rest.strip() if command == "/status" else "") or self.default
-            self.send(self.status(project) if project in self.projects else "Unknown project. See /projects.")
+            project = (rest.strip() if command == "/status" else "") or project
+            self.panel(self.status(project) if project in self.projects else "Unknown project. See /projects.")
             return
-        if command == "/chats":
-            project = rest.strip() or self.default
+        if command in {"/chats","/continue"} and (command == "/chats" or not rest.strip()):
+            project = rest.strip() or project
             kind,prompt,thread = "chats","",None
+        elif command == "/new" and not rest.strip():
+            self.request_input(project)
+            return
         elif command in {"/new","/continue"}:
             project, _, prompt = rest.strip().partition(" ")
             kind,thread = "run",None
             if command == "/continue":
                 thread, _, prompt = prompt.strip().partition(" ")
                 if not re.fullmatch(r"[a-fA-F0-9-]{36}",thread):
-                    self.send("Use /continue project chat-id task. Find IDs with /chats.")
+                    self.panel("Use /continue project chat-id task or pick a chat from 💬 Chats.")
                     return
             if not prompt.strip():
-                self.send("Provide a project and task. See /help.")
+                self.panel("Provide a project and task or use ➕ New task.")
                 return
         elif text.startswith("/"):
-            self.send(HELP)
+            self.panel(HELP)
             return
         else:
-            project,kind,prompt,thread = self.default,"run",text,None
+            mode = self.input_mode()
+            project,thread = (mode["project"],mode["thread"]) if mode else (project,None)
+            kind,prompt = "run",text
         if project not in self.projects:
-            self.send("Unknown project. See /projects.")
+            self.panel("Unknown project. See /projects.")
             return
+        self.set_preference("panel_project",project)
+        self.set_preference("panel_input",None)
         job = self.queue_job(kind,project,prompt,thread)
-        self.send(f"Queued #{job} for {project}. Use /status {project}.")
+        self.panel(f"💬 Loading chats for {project}…" if kind=="chats" else
+                   f"⏳ Task #{job} queued · {project}\nTap 📊 Status for progress.")
 
     def take(self, table, kind):
         key = "update_id" if table == "inbox" else "id"
@@ -270,6 +297,7 @@ class Bridge:
                 continue
             job = row[key]
             success = False
+            threads = []
             try:
                 project = self.projects[row["project"]]
                 if not project.is_dir():
@@ -299,15 +327,19 @@ class Bridge:
                            ("done" if success else "failed",output,job))
                 thread = db.execute("SELECT thread FROM jobs WHERE id=?", (job,)).fetchone()[0]
             try:
-                if success and thread and output.startswith("TELEGRAM_QUESTION:"):
+                if success and thread and output.startswith(("TELEGRAM_QUESTION:","TELEGRAM_CONFIRM:")):
                     question = output.partition(":")[2].strip()
                     if question:
-                        self.ask(question,120,row["project"],thread)
+                        self.ask(question,120,row["project"],thread,output.startswith("TELEGRAM_CONFIRM:"))
                         with self.db() as db:
                             db.execute("UPDATE jobs SET state='awaiting reply' WHERE id=?",(job,))
                         continue
-                self.send(f"#{job} {'finished' if success else 'failed'} · {row['project']}\n"
-                          + (f"Chat {thread}\n" if thread else "") + "\n" + output)
+                if success and kind == "chats":
+                    self.show_chats(row["project"],threads)
+                else:
+                    icon = "✅" if success else "⚠️"
+                    self.panel(f"{icon} #{job} {'finished' if success else 'failed'} · {row['project']}\n\n" + output,
+                               background=True,project=row["project"])
             except BridgeError as error:
                 print(self.safe(error),file=sys.stderr,flush=True)
 
@@ -372,7 +404,7 @@ class Bridge:
             previous = db.execute("SELECT value FROM meta WHERE key='webhook'").fetchone()
         if current and current != url and (not previous or current != previous[0]):
             raise BridgeError("The bot already has an unrelated webhook. Remove it explicitly before connecting this bridge.")
-        self.telegram("setWebhook",{"url":url,"secret_token":self.secret,"allowed_updates":["message"],
+        self.telegram("setWebhook",{"url":url,"secret_token":self.secret,"allowed_updates":["message","callback_query"],
                                     "max_connections":4})
         with self.db() as db:
             db.execute("INSERT OR REPLACE INTO meta VALUES ('webhook',?)",(url,))
@@ -427,6 +459,8 @@ def main():
     sub.add_parser("serve")
     sub.add_parser("quick-tunnel")
     sub.add_parser("webhook-info")
+    sub.add_parser("install-menu")
+    sub.add_parser("panel")
     register = sub.add_parser("register")
     register.add_argument("url")
     notify = sub.add_parser("notify")
@@ -435,6 +469,7 @@ def main():
     ask = sub.add_parser("ask")
     ask.add_argument("--text",required=True)
     ask.add_argument("--minutes",type=int,default=30,choices=range(1,121),metavar="1–120")
+    ask.add_argument("--yes-no",action="store_true")
     answer = sub.add_parser("reply")
     answer.add_argument("question_id")
     args = parser.parse_args()
@@ -444,6 +479,12 @@ def main():
             bridge.serve()
         elif args.action == "quick-tunnel":
             bridge.quick_tunnel()
+        elif args.action == "install-menu":
+            bridge.install_menu()
+            print("Private command menu installed.")
+        elif args.action == "panel":
+            bridge.panel(f"📁 Active project · {bridge.current_project()}\nChoose an action below.")
+            print("Control panel updated.")
         elif args.action == "webhook-info":
             info = bridge.telegram("getWebhookInfo")
             print(json.dumps({k:info.get(k) for k in ("url","pending_update_count","last_error_message")}))
@@ -452,7 +493,7 @@ def main():
         elif args.action == "notify":
             print("Accepted by Telegram." if bridge.notify(args.event,args.text) else "Event already attempted.")
         elif args.action == "ask":
-            print(bridge.ask(args.text,args.minutes))
+            print(bridge.ask(args.text,args.minutes,choices=args.yes_no))
         else:
             with bridge.db() as db:
                 saved = db.execute("SELECT answer,expires FROM questions WHERE id=?", (args.question_id,)).fetchone()
