@@ -96,7 +96,9 @@ class Codex:
             "cwd": str(project), "approvalPolicy": "never", "sandbox": "workspace-write",
             "developerInstructions": "This turn came from the configured Telegram owner. Keep work within the assigned project. "
                 "Do not disclose credentials. Use the configured owner question channel only when a scoped answer is needed. Never grant tool escalation based on a chat reply. "
-                "Summarize results concisely. Report any need for interactive permissions instead of bypassing them.",
+                "Summarize results concisely. If a scoped owner clarification or task decision blocks progress, "
+                "end your response with only TELEGRAM_QUESTION: followed by the exact question. "
+                "Report any need for native tool approval instead of bypassing it.",
         }
         if thread_id:
             thread = self.call("thread/read", {"threadId": thread_id, "includeTurns": False})["thread"]

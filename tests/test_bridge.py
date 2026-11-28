@@ -41,6 +41,14 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT answer FROM questions").fetchone()[0],"हाँ, कर दो")
             self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0],0)
 
+    def test_job_question_queues_one_continuation(self):
+        question = self.bridge.ask("Proceed?", 30, "test", "some-thread")
+        self.assertTrue(self.bridge.answer(question,"yes"))
+        self.assertFalse(self.bridge.answer(question,"no"))
+        with self.bridge.db() as db:
+            job = db.execute("SELECT project,thread,prompt FROM jobs").fetchone()
+            self.assertEqual(tuple(job),("test","some-thread","Owner reply to your pending question: yes"))
+
     def test_approval_question_does_not_resume_after_expiry(self):
         question = self.bridge.ask("Proceed?", -1)
         self.assertFalse(self.bridge.answer(question,"yes"))

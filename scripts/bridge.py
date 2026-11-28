@@ -69,11 +69,17 @@ class Bridge:
                     created INTEGER NOT NULL DEFAULT (unixepoch())
                 );
                 CREATE TABLE IF NOT EXISTS questions (
-                    id TEXT PRIMARY KEY, message_id INTEGER UNIQUE, expires INTEGER NOT NULL, answer TEXT
+                    id TEXT PRIMARY KEY, message_id INTEGER UNIQUE, expires INTEGER NOT NULL, answer TEXT,
+                    project TEXT, thread TEXT
                 );
                 CREATE TABLE IF NOT EXISTS sent (id TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             """)
+            db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(questions)")}
+            for column in ("project","thread"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE questions ADD COLUMN {column} TEXT")
 
     @contextmanager
     def db(self):
@@ -120,10 +126,11 @@ class Bridge:
         self.send(text)
         return True
 
-    def ask(self, text, minutes):
+    def ask(self, text, minutes, project=None, thread=None):
         question = secrets.token_hex(4)
         with self.db() as db:
-            db.execute("INSERT INTO questions (id,expires) VALUES (?,?)", (question,time.time()+minutes*60))
+            db.execute("INSERT INTO questions (id,expires,project,thread) VALUES (?,?,?,?)",
+                       (question,time.time()+minutes*60,project,thread))
         try:
             message = self.send(f"Question {question}\n\n{text}\n\nReply to this message or use /answer {question} your reply.",
                                 reply_markup={"force_reply": True})
@@ -138,9 +145,14 @@ class Bridge:
     def answer(self, key, value, reply_to=None):
         field, identifier = ("message_id", reply_to) if reply_to is not None else ("id", key)
         with self.db() as db:
-            return bool(db.execute(
-                f"UPDATE questions SET answer=? WHERE {field}=? AND answer IS NULL AND expires>?",
-                (value,identifier,time.time())).rowcount)
+            row = db.execute(
+                f"UPDATE questions SET answer=? WHERE {field}=? AND answer IS NULL AND expires>? RETURNING project,thread",
+                (value,identifier,time.time())).fetchone()
+            if row and row["project"] and row["thread"]:
+                db.execute("UPDATE jobs SET state='answered' WHERE thread=? AND state='awaiting reply'", (row["thread"],))
+                db.execute("INSERT INTO jobs (kind,project,prompt,thread) VALUES ('run',?,?,?)",
+                           (row["project"],"Owner reply to your pending question: "+value,row["thread"]))
+            return row is not None
 
     def receive(self, update):
         if not isinstance(update, dict):
@@ -287,6 +299,13 @@ class Bridge:
                            ("done" if success else "failed",output,job))
                 thread = db.execute("SELECT thread FROM jobs WHERE id=?", (job,)).fetchone()[0]
             try:
+                if success and thread and output.startswith("TELEGRAM_QUESTION:"):
+                    question = output.partition(":")[2].strip()
+                    if question:
+                        self.ask(question,120,row["project"],thread)
+                        with self.db() as db:
+                            db.execute("UPDATE jobs SET state='awaiting reply' WHERE id=?",(job,))
+                        continue
                 self.send(f"#{job} {'finished' if success else 'failed'} · {row['project']}\n"
                           + (f"Chat {thread}\n" if thread else "") + "\n" + output)
             except BridgeError as error:
